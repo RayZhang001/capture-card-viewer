@@ -1,11 +1,12 @@
 # Capture Card Viewer
 
-A lightweight USB UVC capture card viewer built with Python and OpenCV. It displays a live, resizable preview window while exposing a local HTTP frame server and CLI so snapshots can be grabbed on demand—without screen-scraping or keeping the preview window uncovered.
+A lightweight, cross-platform (**Windows & Linux**) USB UVC capture card viewer built with `PyAV`, `Pillow`, `FastAPI`, `Typer`, and `Rich`. It captures raw frames via `dshow` (Windows) or `v4l2` (Linux) and serves a live browser MJPEG stream plus HTTP/CLI snapshot endpoints without screen-scraping.
 
 ## Tested Hardware & Environment
 
-- **Capture Device:** USB UVC HDMI video capture card (DirectShow on Windows 11)
-- **Runtime:** Python 3.11+ managed via `uv` (`opencv-python`, `fastapi`, `uvicorn`, `typer`, `rich`)
+- **Capture Device:** USB3 UVC HDMI video capture card (`USB3 Video`, `1920x1080 @ 60 fps`)
+- **Platforms:** Windows 11 (`dshow`) and Linux (`v4l2`)
+- **Runtime:** Python 3.11+ managed via `uv` (`av`, `pillow`, `fastapi`, `uvicorn`, `typer`, `rich`)
 
 ## 1. Setup
 
@@ -13,21 +14,37 @@ A lightweight USB UVC capture card viewer built with Python and OpenCV. It displ
 uv sync
 ```
 
-## 2. Run the Live Viewer
+*(On Linux, ensure your user belongs to the `video` group if `/dev/video*` requires permission: `sudo usermod -aG video $USER`.)*
 
-> **Note:** On Windows, only one application can open a USB UVC capture device at a time. Close the Windows **Camera** app (or any other viewer) before starting `viewer.py`.
+## 2. Run the Viewer & Live Stream
+
+> **Note:** On Windows and Linux, only one application can open a USB capture device at a time. Close other viewers (e.g. Windows **Camera**, OBS, `ffplay`) before starting `capture-viewer`.
 
 List available capture devices:
 ```powershell
 uv run capture-viewer --list-devices
 ```
 
-Start the viewer (defaults: `--device 0`, `1920x1080`, HTTP on `127.0.0.1:8765`):
+Start the server in **headless/server-only mode** (the default—no GUI window or X11/Wayland display required; view live stream at `http://127.0.0.1:8765/`):
 ```powershell
 uv run capture-viewer
 ```
 
-Press `q` or `Esc` (or close the window) to exit.
+Pass `--open` (`-o`) to automatically open the live stream in your default browser:
+```powershell
+uv run capture-viewer --open
+```
+
+Or open the optional lightweight Tkinter desktop window instead of a browser (`--window` / `-w`, requires `python3-tk` on Linux):
+```powershell
+uv run capture-viewer --window
+```
+
+Select a specific device by index or name/path:
+```powershell
+uv run capture-viewer --device "USB3 Video"   # Windows
+uv run capture-viewer --device /dev/video0    # Linux
+```
 
 ## 3. Grab Snapshots via CLI or HTTP
 
@@ -39,7 +56,7 @@ uv run grab-frame
 
 Override width (`0` for native capture resolution) or output path:
 ```powershell
-uv run grab-frame --width 1024 --out C:\path\to\frame.png
+uv run grab-frame --width 1024 --out /path/to/frame.png
 ```
 
 ### Local HTTP Endpoints (`http://127.0.0.1:8765`)

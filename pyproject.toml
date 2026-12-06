@@ -1,11 +1,12 @@
 [project]
 name = "capture-card-viewer"
-version = "0.2.0"
-description = "Live USB capture card viewer with a local HTTP frame server and CLI"
+version = "0.3.0"
+description = "Cross-platform (Windows/Linux) USB capture card viewer with a FastAPI/MJPEG server and CLI"
 requires-python = ">=3.11"
 dependencies = [
+    "av>=14.0.0",
     "fastapi>=0.165.2",
-    "opencv-python>=4.10.0",
+    "pillow>=11.0.0",
     "rich>=15.0.0",
     "typer>=0.29.3",
     "uvicorn>=0.55.0",

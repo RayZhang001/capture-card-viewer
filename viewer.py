@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Live USB capture card viewer with a FastAPI/uvicorn HTTP & MJPEG server."""
+"""Cross-platform (Windows/Linux) USB capture card viewer with FastAPI & MJPEG streaming."""
 
 import asyncio
+import io
 import logging
+import re
+import sys
 import threading
 import time
+import webbrowser
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated
 
-import cv2
+import av
 import typer
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from PIL import Image
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
@@ -31,69 +36,147 @@ console = Console()
 cli = typer.Typer(
     add_completion=False,
     context_settings={"help_option_names": ["-h", "--help"]},
-    help="Live USB capture card viewer + FastAPI frame server.",
+    help="Cross-platform USB capture card viewer + FastAPI/MJPEG frame server.",
 )
 
 
 class FrameStore:
-    """Thread-safe holder for the latest captured frame with change notifications."""
+    """Thread-safe holder for the latest raw VideoFrame with change notifications."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
-        self._frame = None
+        self._frame: av.VideoFrame | None = None
         self._timestamp = 0.0
         self._seq = 0
 
-    def update(self, frame) -> None:
+    def update(self, frame: av.VideoFrame) -> None:
         with self._cond:
             self._frame = frame
             self._timestamp = time.time()
             self._seq += 1
             self._cond.notify_all()
 
-    def get_resized(self, max_width: int | None):
+    def stats(self) -> tuple[tuple[int, int] | None, float, int]:
         with self._cond:
             if self._frame is None:
                 return None, 0.0, self._seq
-            frame = self._frame.copy()
-            ts = self._timestamp
-            seq = self._seq
-        return resize_frame(frame, max_width), ts, seq
+            return (self._frame.height, self._frame.width), self._timestamp, self._seq
 
-    def wait_next(self, last_seq: int, max_width: int | None, timeout: float = 1.0):
+    def get_image(self, max_width: int | None) -> tuple[Image.Image | None, int]:
+        with self._cond:
+            if self._frame is None:
+                return None, self._seq
+            frame = self._frame
+            seq = self._seq
+        return frame_to_pil(frame, max_width), seq
+
+    def wait_next(
+        self, last_seq: int, max_width: int | None, timeout: float = 1.0
+    ) -> tuple[Image.Image | None, int]:
         with self._cond:
             if self._seq == last_seq:
                 self._cond.wait(timeout=timeout)
             if self._frame is None or self._seq == last_seq:
                 return None, self._seq
-            frame = self._frame.copy()
+            frame = self._frame
             seq = self._seq
-        return resize_frame(frame, max_width), seq
+        return frame_to_pil(frame, max_width), seq
 
 
-def resize_frame(frame, max_width: int | None):
-    if max_width and max_width > 0 and frame.shape[1] > max_width:
-        h, w = frame.shape[:2]
-        new_h = max(1, round(h * (max_width / float(w))))
-        return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
-    return frame
+def frame_to_pil(frame: av.VideoFrame, max_width: int | None) -> Image.Image:
+    """Convert and optionally downscale a VideoFrame in C (libswscale) before Pillow."""
+    if max_width and max_width > 0 and frame.width > max_width:
+        new_h = max(1, round(frame.height * (max_width / float(frame.width))))
+        return frame.reformat(width=max_width, height=new_h, format="rgb24").to_image()
+    return frame.reformat(format="rgb24").to_image()
 
 
-def encode_image(frame, ext: str, quality: int = 85) -> bytes:
-    params = [cv2.IMWRITE_JPEG_QUALITY, quality] if ext == ".jpg" else []
-    ok, buf = cv2.imencode(ext, frame, params)
-    if not ok:
-        raise RuntimeError(f"Failed to encode frame as {ext}")
-    return buf.tobytes()
+def encode_image(img: Image.Image, fmt: str, quality: int = 85) -> bytes:
+    buf = io.BytesIO()
+    if fmt == "JPEG":
+        img.save(buf, format="JPEG", quality=quality)
+    else:
+        img.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def enumerate_devices() -> list[dict[str, str]]:
+    """Discover available video capture devices on Windows (dshow) or Linux (v4l2)."""
+    devices: list[dict[str, str]] = []
+    if sys.platform == "win32":
+        with av.logging.Capture() as logs:
+            av.logging.set_level(av.logging.INFO)
+            try:
+                av.open("dummy", format="dshow", options={"list_devices": "true"})
+            except av.FFmpegError:
+                pass
+        raw = "".join(msg for _, mod, msg in logs if mod == "dshow")
+        for line in raw.splitlines():
+            m = re.match(r'^\s*"(.+?)"\s*\(video\)', line)
+            if m:
+                devices.append({"id": m.group(1), "backend": "dshow"})
+        return devices
+
+    if sys.platform.startswith("linux"):
+        paths = sorted(
+            Path("/dev").glob("video*"),
+            key=lambda p: int(m.group(1)) if (m := re.search(r"(\d+)$", p.name)) else 9999,
+        )
+        for p in paths:
+            try:
+                c = av.open(str(p), format="v4l2")
+                if c.streams.video:
+                    devices.append({"id": str(p), "backend": "v4l2"})
+                c.close()
+            except av.FFmpegError:
+                continue
+        return devices
+
+    raise RuntimeError(f"Unsupported platform: {sys.platform}. Supported: Windows and Linux.")
+
+
+def resolve_target(device: str) -> tuple[str, str]:
+    """Resolve an integer index or explicit device name/path into (format, target)."""
+    if sys.platform == "win32":
+        if device.isdigit():
+            devs = enumerate_devices()
+            idx = int(device)
+            if idx >= len(devs):
+                raise RuntimeError(
+                    f"Device index {idx} out of range (found {len(devs)} video device(s)). "
+                    "Run with --list-devices."
+                )
+            return "dshow", f"video={devs[idx]['id']}"
+        name = device[6:] if device.startswith("video=") else device
+        return "dshow", f"video={name}"
+
+    if sys.platform.startswith("linux"):
+        if device.isdigit():
+            return "v4l2", f"/dev/video{device}"
+        return "v4l2", device
+
+    raise RuntimeError(f"Unsupported platform: {sys.platform}. Supported: Windows and Linux.")
+
+
+def print_devices() -> None:
+    devices = enumerate_devices()
+    backend = "DirectShow (dshow)" if sys.platform == "win32" else "Video4Linux2 (v4l2)"
+    table = Table(title=f"Video Capture Devices ({backend})")
+    table.add_column("Index", justify="right", style="cyan")
+    table.add_column("Device ID / Name", style="green")
+    for idx, dev in enumerate(devices):
+        table.add_row(str(idx), dev["id"])
+    console.print(table)
 
 
 def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
-    app = FastAPI(title="Capture Card Viewer", version="0.2.0")
+    app = FastAPI(title="Capture Card Viewer", version="0.3.0")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return (
-            "<!doctype html><html><body style='margin:0;background:#111;display:flex;"
+            "<!doctype html><html><head><title>Capture Card Viewer</title></head>"
+            "<body style='margin:0;background:#111;display:flex;"
             "justify-content:center;align-items:center;height:100vh'>"
             "<img src='/stream.mjpeg?width=1280' style='max-width:100%;max-height:100vh'/>"
             "</body></html>"
@@ -101,47 +184,47 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict:
-        frame, ts, seq = store.get_resized(None)
+        shape, ts, seq = store.stats()
         return {
-            "ok": frame is not None,
-            "shape": list(frame.shape[:2]) if frame is not None else None,
+            "ok": shape is not None,
+            "shape": list(shape) if shape is not None else None,
             "age_seconds": round(time.time() - ts, 3) if ts else None,
             "seq": seq,
         }
 
     @app.get("/frame.png")
     def frame_png(width: int = Query(1280, ge=0)) -> Response:
-        frame, _, _ = store.get_resized(width or None)
-        if frame is None:
+        img, _ = store.get_image(width or None)
+        if img is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
-        return Response(content=encode_image(frame, ".png"), media_type="image/png")
+        return Response(content=encode_image(img, "PNG"), media_type="image/png")
 
     @app.get("/frame.jpg")
     def frame_jpg(
         width: int = Query(1280, ge=0),
         quality: int = Query(85, ge=1, le=100),
     ) -> Response:
-        frame, _, _ = store.get_resized(width or None)
-        if frame is None:
+        img, _ = store.get_image(width or None)
+        if img is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
-        return Response(content=encode_image(frame, ".jpg", quality), media_type="image/jpeg")
+        return Response(content=encode_image(img, "JPEG", quality), media_type="image/jpeg")
 
     @app.get("/save")
     def save_frame(
         width: int = Query(1280, ge=0),
         out: str | None = Query(None),
     ) -> dict:
-        frame, _, _ = store.get_resized(width or None)
-        if frame is None:
+        img, _ = store.get_image(width or None)
+        if img is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
-        png_bytes = encode_image(frame, ".png")
+        png_bytes = encode_image(img, "PNG")
         out_path = Path(out) if out else default_save_path
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(png_bytes)
         return {
             "saved": str(out_path),
-            "width": int(frame.shape[1]),
-            "height": int(frame.shape[0]),
+            "width": img.width,
+            "height": img.height,
             "bytes": len(png_bytes),
         }
 
@@ -153,12 +236,12 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
         async def generate() -> AsyncIterator[bytes]:
             last_seq = 0
             while True:
-                frame, last_seq = await asyncio.to_thread(
+                img, last_seq = await asyncio.to_thread(
                     store.wait_next, last_seq, width or None, 1.0
                 )
-                if frame is None:
+                if img is None:
                     continue
-                jpg = encode_image(frame, ".jpg", quality)
+                jpg = encode_image(img, "JPEG", quality)
                 yield (
                     b"--frame\r\n"
                     b"Content-Type: image/jpeg\r\n"
@@ -175,89 +258,139 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
     return app
 
 
-def print_devices(max_index: int = 6) -> None:
-    table = Table(title="Video Capture Devices (DirectShow)")
-    table.add_column("Index", justify="right", style="cyan")
-    table.add_column("Status", style="green")
-    table.add_column("Resolution")
+def capture_loop(
+    container: av.container.InputContainer,
+    store: FrameStore,
+    stop_event: threading.Event,
+) -> None:
+    stream = container.streams.video[0]
+    try:
+        for frame in container.decode(stream):
+            if stop_event.is_set():
+                break
+            store.update(frame)
+    except av.FFmpegError as exc:
+        if not stop_event.is_set():
+            logger.error("Capture stream error: %s", exc)
 
-    for idx in range(max_index):
-        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-        if cap.isOpened():
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                h, w = frame.shape[:2]
-                table.add_row(str(idx), "available", f"{w}x{h}")
-            else:
-                table.add_row(str(idx), "opened (no frame)", "-")
-            cap.release()
 
-    console.print(table)
+def run_tk_window(store: FrameStore, title: str, server: uvicorn.Server) -> None:
+    try:
+        import tkinter as tk
+        from PIL import ImageTk
+    except ImportError as exc:
+        logger.error(
+            "Tkinter is unavailable (%s). Omit --window and view http://127.0.0.1:%d/ in your browser.",
+            exc,
+            server.config.port,
+        )
+        server.should_exit = True
+        return
+
+    root = tk.Tk()
+    root.title(title)
+    root.geometry("1280x720")
+    label = tk.Label(root, bg="black")
+    label.pack(fill="both", expand=True)
+    last_seq = 0
+
+    def tick() -> None:
+        nonlocal last_seq
+        target_w = max(320, root.winfo_width()) if root.winfo_width() > 1 else 1280
+        img, seq = store.get_image(target_w)
+        if img is not None and seq != last_seq:
+            last_seq = seq
+            tk_img = ImageTk.PhotoImage(img)
+            label.configure(image=tk_img)
+            label._img = tk_img  # keep reference alive
+        root.after(33, tick)
+
+    root.bind("<Escape>", lambda _e: root.destroy())
+    root.after(33, tick)
+    try:
+        root.mainloop()
+    finally:
+        server.should_exit = True
 
 
 @cli.command()
 def run(
     list_devices: Annotated[
-        bool, typer.Option("--list-devices", help="Probe camera indices 0..5 and exit.")
+        bool, typer.Option("--list-devices", help="List available video capture devices and exit.")
     ] = False,
     device: Annotated[
-        int, typer.Option("--device", help="Video capture device index.")
-    ] = 0,
+        str, typer.Option("--device", help="Device index ('0') or name/path ('USB3 Video' or '/dev/video0').")
+    ] = "0",
     width: Annotated[
         int, typer.Option("--width", help="Requested capture width.")
     ] = 1920,
     height: Annotated[
         int, typer.Option("--height", help="Requested capture height.")
     ] = 1080,
+    fps: Annotated[
+        int, typer.Option("--fps", help="Requested capture frame rate.")
+    ] = 60,
     port: Annotated[
         int, typer.Option("--port", help="Local HTTP server port.")
     ] = 8765,
     out: Annotated[
         Path, typer.Option("--out", help="Default path for /save.")
     ] = DEFAULT_SAVE_PATH,
+    open_browser: Annotated[
+        bool, typer.Option("--open", "-o", help="Open live MJPEG preview in default browser.")
+    ] = False,
+    window: Annotated[
+        bool, typer.Option("--window", "-w", help="Open lightweight local Tkinter preview window.")
+    ] = False,
 ) -> None:
     if list_devices:
         print_devices()
         raise typer.Exit()
 
-    cap = cv2.VideoCapture(device, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        logger.error(
-            "Failed to open capture device %d. Close the Windows Camera app (or other viewer) if it is using the capture card.",
-            device,
+    try:
+        fmt, target = resolve_target(device)
+        options = {"video_size": f"{width}x{height}", "framerate": str(fps)}
+        if fmt == "dshow":
+            options["rtbufsize"] = "64M"
+        container = av.open(target, format=fmt, options=options)
+    except Exception as exc:
+        hint = (
+            "Close the Windows Camera app (or other viewer) if it is holding the device."
+            if sys.platform == "win32"
+            else "Check /dev/video* permissions (video group) and close other V4L2 viewers."
         )
+        logger.error("Failed to open capture device %r: %s (%s)", device, exc, hint)
         raise typer.Exit(code=1)
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-
     store = FrameStore()
+    stop_event = threading.Event()
+    threading.Thread(
+        target=capture_loop, args=(container, store, stop_event), daemon=True
+    ).start()
+
     app = create_app(store, out)
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    server = uvicorn.Server(config)
-    threading.Thread(target=server.run, daemon=True).start()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    )
 
-    win_name = f"Capture Card Viewer (device {device}) - q/Esc to quit"
-    cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(win_name, 1280, 720)
+    url = f"http://127.0.0.1:{port}/"
+    logger.info("Streaming %s (%s); live view & API at %s", target, fmt, url)
 
-    logger.info("Streaming device %d; FastAPI server on http://127.0.0.1:%d", device, port)
+    if open_browser:
+        threading.Timer(0.5, webbrowser.open, args=(url,)).start()
+
     try:
-        while True:
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                store.update(frame)
-                cv2.imshow(win_name, frame)
-
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                break
-            if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
-                break
+        if window:
+            threading.Thread(target=server.run, daemon=True).start()
+            run_tk_window(store, f"Capture Card Viewer ({target})", server)
+        else:
+            server.run()
+    except KeyboardInterrupt:
+        pass
     finally:
+        stop_event.set()
         server.should_exit = True
-        cap.release()
-        cv2.destroyAllWindows()
+        container.close()
 
 
 if __name__ == "__main__":

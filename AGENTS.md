@@ -1,19 +1,21 @@
 # AGENTS.md
 
 ## Tech Stack
-- - Python 3.11+ managed with `uv` (`pyproject.toml`), OpenCV (`cv2.CAP_DSHOW`), FastAPI + uvicorn, Typer + Rich, Windows 11.
+- Python 3.11+ managed with `uv` (`pyproject.toml`), `PyAV` (`dshow` on Windows, `v4l2` on Linux), `Pillow`, `FastAPI` + `uvicorn`, `Typer` + `Rich`.
 
 ## Commands
 - Install deps: `uv sync`
-- Grab frame (`1280px` PNG): `uv run grab-frame` → reads `captures\latest_capture.png`
+- List devices: `uv run capture-viewer --list-devices`
+- Start server / browser stream: `uv run capture-viewer` (add `--open` for browser or `--window` for Tkinter)
+- Grab frame (`1280px` PNG): `uv run grab-frame` → writes `captures/latest_capture.png`
 - Grab native resolution: `uv run grab-frame --width 0`
-- Check server health: `curl.exe -s http://127.0.0.1:8765/health`
+- Check server health: `curl -s http://127.0.0.1:8765/health`
 
 ## Gotchas & Constraints
 - **Use `uv`**, not `pip`.
-- **Single-consumer UVC lock:** On Windows DirectShow, only one process can open the capture card. Never open `cv2.VideoCapture` directly while `viewer.py` is running—always fetch frames via `grab_frame.py` or `http://127.0.0.1:8765`.
-- **Do not screen-scrape** `capture-viewer`'s window; `grab-frame` reads directly from the capture buffer even when the window is minimized or covered.
+- **Single-consumer capture lock:** Only one process can open the UVC device at a time (`dshow` / `v4l2`). Never open the capture device directly while `capture-viewer` is running—always fetch frames via `uv run grab-frame` or `http://127.0.0.1:8765`.
+- **Do not screen-scrape** the preview window; `grab-frame` reads directly from the `PyAV` `FrameStore` buffer even when no preview window is open.
 - `captures/` and `.venv/` are gitignored.
 
 ## Guardrails
-- **Require user approval** before `git commit`, `git push`, adding dependencies (`uv add`), or stopping/restarting a running `viewer.py` instance.
+- **Require user approval** before `git commit`, `git push`, adding dependencies (`uv add`), or stopping/restarting a running `capture-viewer` instance.
