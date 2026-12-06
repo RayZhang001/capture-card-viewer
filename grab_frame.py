@@ -1,39 +1,57 @@
 #!/usr/bin/env python3
 """Fetch a frame from the running capture-card-viewer HTTP server and save it to disk."""
 
-import argparse
 import json
-import sys
+import logging
 import urllib.request
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlencode
+
+import typer
+from rich.console import Console
+from rich.logging import RichHandler
 
 DEFAULT_OUT_PATH = Path(__file__).resolve().parent / "captures" / "latest_capture.png"
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(message)s",
+    handlers=[RichHandler(rich_tracebacks=True, show_path=False)],
+)
+logger = logging.getLogger("grab-frame")
+console = Console()
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Grab a frame from capture-card-viewer.")
-    parser.add_argument("--port", type=int, default=8765, help="Viewer HTTP port (default: 8765).")
-    parser.add_argument("--width", type=int, default=1280, help="Output width (0 = native, default: 1280).")
-    parser.add_argument(
-        "--out",
-        default=str(DEFAULT_OUT_PATH),
-        help=f"Output PNG path (default: {DEFAULT_OUT_PATH}).",
-    )
-    args = parser.parse_args()
+cli = typer.Typer(
+    add_completion=False,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help="Grab a frame from capture-card-viewer.",
+)
 
-    params = {"width": str(args.width), "out": args.out}
-    url = f"http://127.0.0.1:{args.port}/save?{urlencode(params)}"
+
+@cli.command()
+def grab(
+    port: Annotated[
+        int, typer.Option("--port", help="Viewer HTTP port.")
+    ] = 8765,
+    width: Annotated[
+        int, typer.Option("--width", help="Output width (0 = native).")
+    ] = 1280,
+    out: Annotated[
+        Path, typer.Option("--out", help="Output PNG path.")
+    ] = DEFAULT_OUT_PATH,
+) -> None:
+    params = {"width": str(width), "out": str(out)}
+    url = f"http://127.0.0.1:{port}/save?{urlencode(params)}"
 
     try:
         with urllib.request.urlopen(url, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        print(json.dumps(data))
-        return 0
+        console.print_json(data=data)
     except Exception as exc:
-        print(f"Failed to grab frame from {url}: {exc}", file=sys.stderr)
-        return 1
+        logger.error("Failed to grab frame from %s: %s", url, exc)
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    cli()

@@ -1,173 +1,247 @@
 #!/usr/bin/env python3
-"""Live USB capture card viewer with a local HTTP frame server."""
+"""Live USB capture card viewer with a FastAPI/uvicorn HTTP & MJPEG server."""
 
-import argparse
-import json
-import sys
+import asyncio
+import logging
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import AsyncIterator
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from typing import Annotated
 
 import cv2
+import typer
+import uvicorn
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from rich.console import Console
+from rich.logging import RichHandler
+from rich.table import Table
 
 DEFAULT_SAVE_PATH = Path(__file__).resolve().parent / "captures" / "latest_capture.png"
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(message)s",
+    handlers=[RichHandler(rich_tracebacks=True, show_path=False)],
+)
+logger = logging.getLogger("capture-card-viewer")
+console = Console()
+
+cli = typer.Typer(
+    add_completion=False,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help="Live USB capture card viewer + FastAPI frame server.",
+)
+
 
 class FrameStore:
-    """Thread-safe holder for the latest captured frame."""
+    """Thread-safe holder for the latest captured frame with change notifications."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
         self._frame = None
         self._timestamp = 0.0
+        self._seq = 0
 
     def update(self, frame) -> None:
-        with self._lock:
+        with self._cond:
             self._frame = frame
             self._timestamp = time.time()
+            self._seq += 1
+            self._cond.notify_all()
 
     def get_resized(self, max_width: int | None):
-        with self._lock:
+        with self._cond:
             if self._frame is None:
-                return None, 0.0
+                return None, 0.0, self._seq
             frame = self._frame.copy()
             ts = self._timestamp
+            seq = self._seq
+        return resize_frame(frame, max_width), ts, seq
 
-        if max_width and max_width > 0 and frame.shape[1] > max_width:
-            h, w = frame.shape[:2]
-            new_h = max(1, round(h * (max_width / float(w))))
-            frame = cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
-        return frame, ts
+    def wait_next(self, last_seq: int, max_width: int | None, timeout: float = 1.0):
+        with self._cond:
+            if self._seq == last_seq:
+                self._cond.wait(timeout=timeout)
+            if self._frame is None or self._seq == last_seq:
+                return None, self._seq
+            frame = self._frame.copy()
+            seq = self._seq
+        return resize_frame(frame, max_width), seq
 
 
-def encode_png(frame) -> bytes:
-    ok, buf = cv2.imencode(".png", frame)
+def resize_frame(frame, max_width: int | None):
+    if max_width and max_width > 0 and frame.shape[1] > max_width:
+        h, w = frame.shape[:2]
+        new_h = max(1, round(h * (max_width / float(w))))
+        return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
+    return frame
+
+
+def encode_image(frame, ext: str, quality: int = 85) -> bytes:
+    params = [cv2.IMWRITE_JPEG_QUALITY, quality] if ext == ".jpg" else []
+    ok, buf = cv2.imencode(ext, frame, params)
     if not ok:
-        raise RuntimeError("Failed to encode frame as PNG")
+        raise RuntimeError(f"Failed to encode frame as {ext}")
     return buf.tobytes()
 
 
-def make_handler(store: FrameStore, default_save_path: Path):
-    class FrameHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args) -> None:
-            return
+def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
+    app = FastAPI(title="Capture Card Viewer", version="0.2.0")
 
-        def _parse_width(self, qs: dict[str, list[str]]) -> int | None:
-            raw = qs.get("width", [None])[0]
-            if raw is None:
-                return 1280
-            val = int(raw)
-            return val if val > 0 else None
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        return (
+            "<!doctype html><html><body style='margin:0;background:#111;display:flex;"
+            "justify-content:center;align-items:center;height:100vh'>"
+            "<img src='/stream.mjpeg?width=1280' style='max-width:100%;max-height:100vh'/>"
+            "</body></html>"
+        )
 
-        def do_GET(self) -> None:
-            parsed = urlparse(self.path)
-            qs = parse_qs(parsed.query)
+    @app.get("/health")
+    def health() -> dict:
+        frame, ts, seq = store.get_resized(None)
+        return {
+            "ok": frame is not None,
+            "shape": list(frame.shape[:2]) if frame is not None else None,
+            "age_seconds": round(time.time() - ts, 3) if ts else None,
+            "seq": seq,
+        }
 
-            if parsed.path == "/health":
-                frame, ts = store.get_resized(None)
-                payload = {
-                    "ok": frame is not None,
-                    "shape": list(frame.shape[:2]) if frame is not None else None,
-                    "age_seconds": round(time.time() - ts, 3) if ts else None,
-                }
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+    @app.get("/frame.png")
+    def frame_png(width: int = Query(1280, ge=0)) -> Response:
+        frame, _, _ = store.get_resized(width or None)
+        if frame is None:
+            raise HTTPException(status_code=503, detail="No frame captured yet")
+        return Response(content=encode_image(frame, ".png"), media_type="image/png")
 
-            if parsed.path in ("/frame.png", "/save"):
-                width = self._parse_width(qs)
-                frame, _ = store.get_resized(width)
+    @app.get("/frame.jpg")
+    def frame_jpg(
+        width: int = Query(1280, ge=0),
+        quality: int = Query(85, ge=1, le=100),
+    ) -> Response:
+        frame, _, _ = store.get_resized(width or None)
+        if frame is None:
+            raise HTTPException(status_code=503, detail="No frame captured yet")
+        return Response(content=encode_image(frame, ".jpg", quality), media_type="image/jpeg")
+
+    @app.get("/save")
+    def save_frame(
+        width: int = Query(1280, ge=0),
+        out: str | None = Query(None),
+    ) -> dict:
+        frame, _, _ = store.get_resized(width or None)
+        if frame is None:
+            raise HTTPException(status_code=503, detail="No frame captured yet")
+        png_bytes = encode_image(frame, ".png")
+        out_path = Path(out) if out else default_save_path
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(png_bytes)
+        return {
+            "saved": str(out_path),
+            "width": int(frame.shape[1]),
+            "height": int(frame.shape[0]),
+            "bytes": len(png_bytes),
+        }
+
+    @app.get("/stream.mjpeg")
+    async def stream_mjpeg(
+        width: int = Query(1280, ge=0),
+        quality: int = Query(80, ge=1, le=100),
+    ) -> StreamingResponse:
+        async def generate() -> AsyncIterator[bytes]:
+            last_seq = 0
+            while True:
+                frame, last_seq = await asyncio.to_thread(
+                    store.wait_next, last_seq, width or None, 1.0
+                )
                 if frame is None:
-                    self.send_error(503, "No frame captured yet")
-                    return
+                    continue
+                jpg = encode_image(frame, ".jpg", quality)
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                    + jpg
+                    + b"\r\n"
+                )
 
-                png_bytes = encode_png(frame)
-                if parsed.path == "/save":
-                    out_param = qs.get("out", [None])[0]
-                    out_path = Path(out_param) if out_param else default_save_path
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_bytes(png_bytes)
-                    body = json.dumps(
-                        {
-                            "saved": str(out_path),
-                            "width": int(frame.shape[1]),
-                            "height": int(frame.shape[0]),
-                            "bytes": len(png_bytes),
-                        }
-                    ).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
+        return StreamingResponse(
+            generate(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
 
-                self.send_response(200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(png_bytes)))
-                self.end_headers()
-                self.wfile.write(png_bytes)
-                return
-
-            self.send_error(404, "Not found")
-
-    return FrameHandler
+    return app
 
 
-def list_devices(max_index: int = 6) -> None:
+def print_devices(max_index: int = 6) -> None:
+    table = Table(title="Video Capture Devices (DirectShow)")
+    table.add_column("Index", justify="right", style="cyan")
+    table.add_column("Status", style="green")
+    table.add_column("Resolution")
+
     for idx in range(max_index):
         cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
         if cap.isOpened():
             ok, frame = cap.read()
             if ok and frame is not None:
                 h, w = frame.shape[:2]
-                print(f"Device {idx}: available ({w}x{h})")
+                table.add_row(str(idx), "available", f"{w}x{h}")
             else:
-                print(f"Device {idx}: opened, no frame")
+                table.add_row(str(idx), "opened (no frame)", "-")
             cap.release()
 
+    console.print(table)
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Live USB capture card viewer + HTTP frame server.")
-    parser.add_argument("--list-devices", action="store_true", help="Probe camera indices 0..5 and exit.")
-    parser.add_argument("--device", type=int, default=0, help="Video capture device index (default: 0).")
-    parser.add_argument("--width", type=int, default=1920, help="Requested capture width (default: 1920).")
-    parser.add_argument("--height", type=int, default=1080, help="Requested capture height (default: 1080).")
-    parser.add_argument("--port", type=int, default=8765, help="Local HTTP server port (default: 8765).")
-    parser.add_argument("--out", type=Path, default=DEFAULT_SAVE_PATH, help="Default path for /save.")
-    args = parser.parse_args()
 
-    if args.list_devices:
-        list_devices()
-        return 0
+@cli.command()
+def run(
+    list_devices: Annotated[
+        bool, typer.Option("--list-devices", help="Probe camera indices 0..5 and exit.")
+    ] = False,
+    device: Annotated[
+        int, typer.Option("--device", help="Video capture device index.")
+    ] = 0,
+    width: Annotated[
+        int, typer.Option("--width", help="Requested capture width.")
+    ] = 1920,
+    height: Annotated[
+        int, typer.Option("--height", help="Requested capture height.")
+    ] = 1080,
+    port: Annotated[
+        int, typer.Option("--port", help="Local HTTP server port.")
+    ] = 8765,
+    out: Annotated[
+        Path, typer.Option("--out", help="Default path for /save.")
+    ] = DEFAULT_SAVE_PATH,
+) -> None:
+    if list_devices:
+        print_devices()
+        raise typer.Exit()
 
-    cap = cv2.VideoCapture(args.device, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(device, cv2.CAP_DSHOW)
     if not cap.isOpened():
-        print(
-            f"Failed to open capture device {args.device}. "
-            "Close the Windows Camera app (or other viewer) if it is using the capture card.",
-            file=sys.stderr,
+        logger.error(
+            "Failed to open capture device %d. Close the Windows Camera app (or other viewer) if it is using the capture card.",
+            device,
         )
-        return 1
+        raise typer.Exit(code=1)
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
 
     store = FrameStore()
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(store, args.out))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    app = create_app(store, out)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    threading.Thread(target=server.run, daemon=True).start()
 
-    win_name = f"Capture Card Viewer (device {args.device}) - q/Esc to quit"
+    win_name = f"Capture Card Viewer (device {device}) - q/Esc to quit"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win_name, 1280, 720)
 
-    print(f"Streaming device {args.device}; HTTP frame server on http://127.0.0.1:{args.port}")
+    logger.info("Streaming device %d; FastAPI server on http://127.0.0.1:%d", device, port)
     try:
         while True:
             ok, frame = cap.read()
@@ -181,12 +255,10 @@ def main() -> int:
             if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
-        server.shutdown()
+        server.should_exit = True
         cap.release()
         cv2.destroyAllWindows()
 
-    return 0
-
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    cli()
