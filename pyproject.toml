@@ -1,0 +1,8 @@
+[project]
+name = "capture-card-viewer"
+version = "0.1.0"
+description = "Live USB capture card viewer with a local HTTP frame server and CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "opencv-python>=4.10.0",
+]

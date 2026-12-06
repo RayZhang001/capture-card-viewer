@@ -1,0 +1,5 @@
+.venv/
+captures/
+__pycache__/
+*.py[cod]
+ocr_image.ps1
