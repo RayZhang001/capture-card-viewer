@@ -56,6 +56,12 @@ class FrameStore:
             self._seq += 1
             self._cond.notify_all()
 
+    def clear(self) -> None:
+        with self._cond:
+            self._frame = None
+            self._timestamp = 0.0
+            self._cond.notify_all()
+
     def stats(self) -> tuple[tuple[int, int] | None, float, int]:
         with self._cond:
             if self._frame is None:
@@ -169,8 +175,180 @@ def print_devices() -> None:
     console.print(table)
 
 
-def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
-    app = FastAPI(title="Capture Card Viewer", version="0.3.0")
+class CaptureManager:
+    """Manages the capture device lifecycle, supporting continuous or on-demand streaming."""
+
+    def __init__(
+        self,
+        device: str,
+        width: int,
+        height: int,
+        fps: int,
+        store: FrameStore,
+        on_demand: bool = False,
+        idle_timeout: float = 10.0,
+    ) -> None:
+        self.device = device
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.store = store
+        self.on_demand = on_demand
+        self.idle_timeout = max(1.0, idle_timeout)
+
+        self._lock = threading.Lock()
+        self._viewers = 0
+        self._last_activity = 0.0
+        self._container: av.container.InputContainer | None = None
+        self._stop_event: threading.Event | None = None
+        self._thread: threading.Thread | None = None
+        self._idle_timer: threading.Timer | None = None
+        self._last_error: str | None = None
+        self._active_target: str | None = None
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def viewers(self) -> int:
+        with self._lock:
+            return self._viewers
+
+    @property
+    def last_error(self) -> str | None:
+        with self._lock:
+            return self._last_error
+
+    def _resolve(self) -> tuple[str, str]:
+        if self.device == "auto":
+            devs = enumerate_devices()
+            if not devs:
+                raise RuntimeError("No video capture devices found")
+            return devs[0]["backend"], devs[0]["id"]
+        return resolve_target(self.device)
+
+    def start_capture(self) -> None:
+        with self._lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            if self._thread is not None and self._thread.is_alive():
+                return
+            try:
+                fmt, target = self._resolve()
+                options = {"video_size": f"{self.width}x{self.height}", "framerate": str(self.fps)}
+                if fmt == "dshow":
+                    options["rtbufsize"] = "64M"
+                container = av.open(target, format=fmt, options=options)
+            except Exception as exc:
+                self._last_error = str(exc)
+                logger.error("Failed to open capture device %r: %s", self.device, exc)
+                raise
+
+            self._last_error = None
+            self._active_target = target
+            self._container = container
+            self._stop_event = threading.Event()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                args=(container, self._stop_event),
+                daemon=True,
+            )
+            self._thread.start()
+            logger.info("Capture started on %s (%s)", target, fmt)
+
+    def _run_loop(
+        self,
+        container: av.container.InputContainer,
+        stop_event: threading.Event,
+    ) -> None:
+        try:
+            capture_loop(container, self.store, stop_event)
+        finally:
+            try:
+                container.close()
+            except Exception:
+                pass
+            with self._lock:
+                if self._container is container:
+                    self._container = None
+                    self._thread = None
+                    self._stop_event = None
+            self.store.clear()
+
+    def stop_capture(self) -> None:
+        with self._lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            stop_ev = self._stop_event
+            thread = self._thread
+        if stop_ev is not None:
+            stop_ev.set()
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        logger.info("Capture stopped (idle).")
+
+    def acquire(self) -> None:
+        with self._lock:
+            self._viewers += 1
+            self._last_activity = time.monotonic()
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        if self.on_demand:
+            try:
+                self.start_capture()
+            except Exception:
+                self.release()
+                raise
+
+    def release(self) -> None:
+        with self._lock:
+            self._viewers = max(0, self._viewers - 1)
+            self._last_activity = time.monotonic()
+            if self.on_demand and self._viewers == 0:
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                self._idle_timer = threading.Timer(self.idle_timeout, self._maybe_stop)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+    def _maybe_stop(self) -> None:
+        should_stop = False
+        with self._lock:
+            if (
+                self.on_demand
+                and self._viewers == 0
+                and (time.monotonic() - self._last_activity) >= (self.idle_timeout - 0.1)
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                should_stop = True
+        if should_stop:
+            self.stop_capture()
+
+    def get_image_on_demand(self, max_width: int | None, timeout: float = 5.0) -> Image.Image | None:
+        self.acquire()
+        try:
+            img, seq = self.store.get_image(max_width)
+            if img is not None:
+                return img
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                remaining = max(0.1, min(0.5, deadline - time.monotonic()))
+                img, seq = self.store.wait_next(seq, max_width, timeout=remaining)
+                if img is not None:
+                    return img
+            return None
+        finally:
+            self.release()
+
+
+def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManager) -> FastAPI:
+    app = FastAPI(title="Capture Card Viewer", version="0.3.1")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -186,15 +364,22 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
     def health() -> dict:
         shape, ts, seq = store.stats()
         return {
-            "ok": shape is not None,
+            "ok": True if manager.on_demand else (shape is not None),
+            "streaming": manager.is_running,
+            "viewers": manager.viewers,
+            "on_demand": manager.on_demand,
             "shape": list(shape) if shape is not None else None,
             "age_seconds": round(time.time() - ts, 3) if ts else None,
             "seq": seq,
+            "last_error": manager.last_error,
         }
 
     @app.get("/frame.png")
     def frame_png(width: int = Query(1280, ge=0)) -> Response:
-        img, _ = store.get_image(width or None)
+        try:
+            img = manager.get_image_on_demand(width or None)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
         if img is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
         return Response(content=encode_image(img, "PNG"), media_type="image/png")
@@ -204,7 +389,10 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
         width: int = Query(1280, ge=0),
         quality: int = Query(85, ge=1, le=100),
     ) -> Response:
-        img, _ = store.get_image(width or None)
+        try:
+            img = manager.get_image_on_demand(width or None)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
         if img is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
         return Response(content=encode_image(img, "JPEG", quality), media_type="image/jpeg")
@@ -214,7 +402,10 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
         width: int = Query(1280, ge=0),
         out: str | None = Query(None),
     ) -> dict:
-        img, _ = store.get_image(width or None)
+        try:
+            img = manager.get_image_on_demand(width or None)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
         if img is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
         png_bytes = encode_image(img, "PNG")
@@ -233,22 +424,30 @@ def create_app(store: FrameStore, default_save_path: Path) -> FastAPI:
         width: int = Query(1280, ge=0),
         quality: int = Query(80, ge=1, le=100),
     ) -> StreamingResponse:
+        try:
+            await asyncio.to_thread(manager.acquire)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
+
         async def generate() -> AsyncIterator[bytes]:
             last_seq = 0
-            while True:
-                img, last_seq = await asyncio.to_thread(
-                    store.wait_next, last_seq, width or None, 1.0
-                )
-                if img is None:
-                    continue
-                jpg = encode_image(img, "JPEG", quality)
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n"
-                    + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
-                    + jpg
-                    + b"\r\n"
-                )
+            try:
+                while True:
+                    img, last_seq = await asyncio.to_thread(
+                        store.wait_next, last_seq, width or None, 1.0
+                    )
+                    if img is None:
+                        continue
+                    jpg = encode_image(img, "JPEG", quality)
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                        + jpg
+                        + b"\r\n"
+                    )
+            finally:
+                manager.release()
 
         return StreamingResponse(
             generate(),
@@ -342,39 +541,50 @@ def run(
     window: Annotated[
         bool, typer.Option("--window", "-w", help="Open lightweight local Tkinter preview window.")
     ] = False,
+    on_demand: Annotated[
+        bool, typer.Option("--on-demand", help="Open capture device only while viewers/requests are active.")
+    ] = False,
+    idle_timeout: Annotated[
+        float, typer.Option("--idle-timeout", help="Seconds to keep capture open after last viewer leaves (on-demand mode).")
+    ] = 10.0,
 ) -> None:
     if list_devices:
         print_devices()
         raise typer.Exit()
 
-    try:
-        fmt, target = resolve_target(device)
-        options = {"video_size": f"{width}x{height}", "framerate": str(fps)}
-        if fmt == "dshow":
-            options["rtbufsize"] = "64M"
-        container = av.open(target, format=fmt, options=options)
-    except Exception as exc:
-        hint = (
-            "Close the Windows Camera app (or other viewer) if it is holding the device."
-            if sys.platform == "win32"
-            else "Check /dev/video* permissions (video group) and close other V4L2 viewers."
-        )
-        logger.error("Failed to open capture device %r: %s (%s)", device, exc, hint)
-        raise typer.Exit(code=1)
-
     store = FrameStore()
-    stop_event = threading.Event()
-    threading.Thread(
-        target=capture_loop, args=(container, store, stop_event), daemon=True
-    ).start()
+    manager = CaptureManager(
+        device=device,
+        width=width,
+        height=height,
+        fps=fps,
+        store=store,
+        on_demand=on_demand,
+        idle_timeout=idle_timeout,
+    )
 
-    app = create_app(store, out)
+    if not on_demand:
+        try:
+            manager.start_capture()
+        except Exception as exc:
+            hint = (
+                "Close the Windows Camera app (or other viewer) if it is holding the device."
+                if sys.platform == "win32"
+                else "Check /dev/video* permissions (video group) and close other V4L2 viewers."
+            )
+            logger.error("Failed to open capture device %r: %s (%s)", device, exc, hint)
+            raise typer.Exit(code=1)
+
+    app = create_app(store, out, manager)
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
     )
 
     url = f"http://127.0.0.1:{port}/"
-    logger.info("Streaming %s (%s); live view & API at %s", target, fmt, url)
+    if on_demand:
+        logger.info("On-demand capture server ready (%s, idle=%ss) at %s", device, idle_timeout, url)
+    else:
+        logger.info("Streaming %s; live view & API at %s", device, url)
 
     if open_browser:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
@@ -382,15 +592,14 @@ def run(
     try:
         if window:
             threading.Thread(target=server.run, daemon=True).start()
-            run_tk_window(store, f"Capture Card Viewer ({target})", server)
+            run_tk_window(store, f"Capture Card Viewer ({device})", server)
         else:
             server.run()
     except KeyboardInterrupt:
         pass
     finally:
-        stop_event.set()
         server.should_exit = True
-        container.close()
+        manager.stop_capture()
 
 
 if __name__ == "__main__":
