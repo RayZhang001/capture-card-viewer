@@ -2,9 +2,12 @@
 """Cross-platform (Windows/Linux) USB capture card viewer with FastAPI & MJPEG streaming."""
 
 import asyncio
+import fractions
 import io
 import logging
+import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -17,13 +20,15 @@ import av
 import typer
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image
+from pydantic import BaseModel, Field
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.table import Table
 
 DEFAULT_SAVE_PATH = Path(__file__).resolve().parent / "captures" / "latest_capture.png"
+INDEX_HTML_PATH = Path(__file__).resolve().parent / "index.html"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,8 +55,13 @@ class FrameStore:
         self._shape: tuple[int, int] | None = None
         self._codec: str | None = None
         self._timestamp = 0.0
+        self._started_at = 0.0
         self._seq = 0
         self._active = False
+        self._last_frame_bytes = 0
+        self._bytes_total = 0
+        self._last_encoded_seq = 0
+        self._dropped_packets = 0
         self._jpeg_cache: dict[tuple[int | None, int], tuple[int, bytes]] = {}
 
     def start(self, codec: str | None = None) -> None:
@@ -61,9 +71,18 @@ class FrameStore:
             self._shape = None
             self._codec = codec
             self._timestamp = 0.0
+            self._started_at = time.monotonic()
             self._active = True
+            self._last_frame_bytes = 0
+            self._bytes_total = 0
+            self._last_encoded_seq = 0
+            self._dropped_packets = 0
             self._jpeg_cache.clear()
             self._cond.notify_all()
+
+    def record_dropped(self) -> None:
+        with self._cond:
+            self._dropped_packets += 1
 
     def update(self, frame: av.VideoFrame) -> None:
         with self._cond:
@@ -76,6 +95,7 @@ class FrameStore:
             self._cond.notify_all()
 
     def update_jpeg(self, jpeg_bytes: bytes, shape: tuple[int, int] | None = None) -> None:
+        sz = len(jpeg_bytes)
         with self._cond:
             self._frame = None
             self._jpeg_bytes = jpeg_bytes
@@ -83,6 +103,8 @@ class FrameStore:
                 self._shape = shape
             self._timestamp = time.time()
             self._seq += 1
+            self._last_frame_bytes = sz
+            self._bytes_total += sz
             self._jpeg_cache.clear()
             self._cond.notify_all()
 
@@ -92,13 +114,26 @@ class FrameStore:
             self._jpeg_bytes = None
             self._shape = None
             self._timestamp = 0.0
+            self._started_at = 0.0
             self._active = False
             self._jpeg_cache.clear()
             self._cond.notify_all()
 
-    def stats(self) -> tuple[tuple[int, int] | None, float, int, str | None, bool]:
+    def stats(self) -> dict:
         with self._cond:
-            return self._shape, self._timestamp, self._seq, self._codec, self._active
+            uptime = round(time.monotonic() - self._started_at, 1) if (self._active and self._started_at) else None
+            return {
+                "shape": self._shape,
+                "timestamp": self._timestamp,
+                "seq": self._seq,
+                "codec": self._codec,
+                "active": self._active,
+                "passthrough": self._codec == "mjpeg" and self._jpeg_bytes is not None,
+                "frame_bytes": self._last_frame_bytes or None,
+                "bytes_total": self._bytes_total,
+                "dropped_packets": self._dropped_packets,
+                "uptime_seconds": uptime,
+            }
 
     def _materialize_pil(
         self,
@@ -159,17 +194,35 @@ class FrameStore:
             if cached is not None and cached[0] == seq:
                 return cached[1]
 
-        img = self._materialize_pil(frame, jpeg_bytes, norm_w)
-        if img is None:
-            return None
-        encoded = encode_image(img, "JPEG", quality)
+        if frame is not None:
+            encoded = encode_mjpeg_av(frame, norm_w, _quality_to_qscale(quality))
+        else:
+            img = self._materialize_pil(frame, jpeg_bytes, norm_w)
+            if img is None:
+                return None
+            encoded = encode_image(img, "JPEG", quality)
 
         with self._cond:
             if self._seq == seq:
                 if len(self._jpeg_cache) >= 16:
                     self._jpeg_cache.clear()
                 self._jpeg_cache[cache_key] = (seq, encoded)
+                if self._codec != "mjpeg" and seq != self._last_encoded_seq:
+                    self._last_encoded_seq = seq
+                    self._last_frame_bytes = len(encoded)
+                    self._bytes_total += len(encoded)
         return encoded
+
+    def wait_next_raw(
+        self, last_seq: int, timeout: float = 1.0
+    ) -> tuple[av.VideoFrame | None, bytes | None, int, bool]:
+        with self._cond:
+            if self._seq == last_seq and self._active:
+                self._cond.wait(timeout=timeout)
+            active = self._active
+            if (self._frame is None and self._jpeg_bytes is None) or self._seq == last_seq:
+                return None, None, self._seq, active
+            return self._frame, self._jpeg_bytes, self._seq, active
 
     def get_jpeg(
         self, max_width: int | None, quality: int
@@ -210,6 +263,41 @@ def frame_to_pil(frame: av.VideoFrame, max_width: int | None) -> Image.Image:
         new_h = max(1, round(frame.height * (max_width / float(frame.width))))
         return frame.reformat(width=max_width, height=new_h, format="rgb24").to_image()
     return frame.reformat(format="rgb24").to_image()
+
+
+def encode_mjpeg_av(frame: av.VideoFrame, max_width: int | None, qscale: int = 2) -> bytes:
+    """Fast C-level MJPEG encode via PyAV (yuvj422p 4:2:2), skipping RGB24 and Pillow."""
+    target_w = frame.width
+    target_h = frame.height
+    if max_width and max_width > 0 and frame.width > max_width:
+        target_w = max(2, max_width & ~1)
+        target_h = max(2, round(frame.height * (target_w / float(frame.width))) & ~1)
+    fv = frame.reformat(width=target_w, height=target_h, format="yuvj422p")
+    enc = av.CodecContext.create("mjpeg", "w")
+    enc.width = target_w
+    enc.height = target_h
+    enc.pix_fmt = "yuvj422p"
+    enc.time_base = fractions.Fraction(1, 30)
+    q = max(2, min(31, int(qscale)))
+    enc.qmin = q
+    enc.qmax = q
+    enc.global_quality = q * 118
+    enc.open()
+    pkts = enc.encode(fv) + enc.encode(None)
+    return b"".join(bytes(p) for p in pkts)
+
+
+def _quality_to_qscale(quality: int) -> int:
+    """Map 1..100 UI quality slider to FFmpeg MJPEG qscale (2=best .. 12=light)."""
+    if quality >= 93:
+        return 2
+    if quality >= 87:
+        return 3
+    if quality >= 78:
+        return 4
+    if quality >= 65:
+        return 6
+    return max(2, min(16, round(16 - (quality / 100.0) * 14)))
 
 
 def encode_image(img: Image.Image, fmt: str, quality: int = 85) -> bytes:
@@ -279,6 +367,127 @@ def resolve_target(device: str) -> tuple[str, str]:
     raise RuntimeError(f"Unsupported platform: {sys.platform}. Supported: Windows and Linux.")
 
 
+_proc_lock = threading.Lock()
+_proc_prev_cpu: tuple[float, int] | None = None
+
+
+def _process_stats() -> tuple[float | None, float | None]:
+    """Return (interval_cpu_pct, rss_mb) on Linux via /proc; (None, None) elsewhere."""
+    global _proc_prev_cpu
+    if not sys.platform.startswith("linux"):
+        return None, None
+    cpu_pct: float | None = None
+    rss_mb: float | None = None
+    try:
+        with open("/proc/self/stat", "r", encoding="ascii") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        ticks = int(fields[11]) + int(fields[12])
+        now = time.monotonic()
+        hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+        with _proc_lock:
+            if _proc_prev_cpu is not None:
+                prev_t, prev_ticks = _proc_prev_cpu
+                dt = now - prev_t
+                if dt >= 0.25:
+                    cpu_pct = round(max(0.0, ((ticks - prev_ticks) / hz) / dt * 100.0), 1)
+                    _proc_prev_cpu = (now, ticks)
+            else:
+                _proc_prev_cpu = (now, ticks)
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/status", "r", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss_mb = round(int(line.split()[1]) / 1024.0, 1)
+                    break
+    except Exception:
+        pass
+    return cpu_pct, rss_mb
+
+
+def _probe_v4l2_modes(device_path: str) -> dict[str, dict[str, list[int]]]:
+    """Query supported discrete formats, resolutions, and FPS via V4L2 ioctls."""
+    import fcntl
+    import os
+    vidioc_enum_fmt = 0xC0405602
+    vidioc_enum_framesizes = 0xC02C564A
+    vidioc_enum_frameintervals = 0xC034564B
+    fourcc_map = {"MJPG": "mjpeg", "YUYV": "yuyv"}
+    modes: dict[str, dict[str, list[int]]] = {}
+    fd = os.open(device_path, os.O_RDONLY)
+    try:
+        for i in range(16):
+            buf = bytearray(64)
+            struct.pack_into("<II", buf, 0, i, 1)
+            try:
+                fcntl.ioctl(fd, vidioc_enum_fmt, buf)
+            except OSError:
+                break
+            fcc_raw = bytes(buf[44:48])
+            fcc = fcc_raw.decode("ascii", "replace")
+            fmt_key = fourcc_map.get(fcc, fcc.lower())
+            res_map: dict[str, list[int]] = {}
+            for j in range(64):
+                fb = bytearray(44)
+                struct.pack_into("<I4s", fb, 0, j, fcc_raw)
+                try:
+                    fcntl.ioctl(fd, vidioc_enum_framesizes, fb)
+                except OSError:
+                    break
+                if struct.unpack_from("<I", fb, 8)[0] != 1:  # DISCRETE only
+                    continue
+                w, h = struct.unpack_from("<II", fb, 12)
+                fps_vals: list[int] = []
+                for k in range(32):
+                    ib = bytearray(52)
+                    struct.pack_into("<I4sII", ib, 0, k, fcc_raw, w, h)
+                    try:
+                        fcntl.ioctl(fd, vidioc_enum_frameintervals, ib)
+                    except OSError:
+                        break
+                    if struct.unpack_from("<I", ib, 16)[0] != 1:
+                        continue
+                    num, den = struct.unpack_from("<II", ib, 20)
+                    if num > 0:
+                        fps_i = int(round(den / num))
+                        if fps_i not in fps_vals:
+                            fps_vals.append(fps_i)
+                if fps_vals:
+                    res_map[f"{w}x{h}"] = sorted(fps_vals, reverse=True)
+            if res_map:
+                modes[fmt_key] = res_map
+    finally:
+        os.close(fd)
+    return modes
+
+
+def _probe_dshow_modes(target: str) -> dict[str, dict[str, list[int]]]:
+    """Query supported resolutions and FPS on Windows dshow via FFmpeg list_options."""
+    res_map: dict[str, set[int]] = {}
+    with av.logging.Capture() as logs:
+        av.logging.set_level(av.logging.INFO)
+        try:
+            av.open(target, format="dshow", options={"list_options": "true"})
+        except av.FFmpegError:
+            pass
+    raw = "".join(msg for _, mod, msg in logs if mod == "dshow")
+    for line in raw.splitlines():
+        m = re.search(r"pixel_format=\S+\s+min s=(\d+x\d+) fps=([\d.]+)\s+max s=\d+x\d+ fps=([\d.]+)", line)
+        if not m:
+            continue
+        res, lo_s, hi_s = m.group(1), float(m.group(2)), float(m.group(3))
+        hi = int(round(hi_s))
+        lo = int(round(lo_s))
+        vals = res_map.setdefault(res, set())
+        for candidate in (60, 50, 30, 25, 20, 15, 10, hi, lo):
+            if lo <= candidate <= hi:
+                vals.add(candidate)
+    if not res_map:
+        return {}
+    return {"auto": {k: sorted(v, reverse=True) for k, v in res_map.items()}}
+
+
 def print_devices() -> None:
     devices = enumerate_devices()
     backend = "DirectShow (dshow)" if sys.platform == "win32" else "Video4Linux2 (v4l2)"
@@ -304,6 +513,7 @@ class CaptureManager:
         idle_timeout: float = 10.0,
         input_format: str = "auto",
         stream_fps: float = 0.0,
+        stream_mode: str = "mjpeg",
     ) -> None:
         self.device = device
         self.width = width
@@ -314,8 +524,10 @@ class CaptureManager:
         self.idle_timeout = max(1.0, idle_timeout)
         self.input_format = input_format.lower()
         self.stream_fps = max(0.0, stream_fps)
+        self.stream_mode = stream_mode
 
         self._lock = threading.Lock()
+        self._reconfig_lock = threading.Lock()
         self._viewers = 0
         self._last_activity = 0.0
         self._container: av.container.InputContainer | None = None
@@ -324,6 +536,7 @@ class CaptureManager:
         self._idle_timer: threading.Timer | None = None
         self._last_error: str | None = None
         self._active_target: str | None = None
+        self._modes: dict[str, dict[str, list[int]]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -382,6 +595,17 @@ class CaptureManager:
                 return
             try:
                 fmt, target = self._resolve()
+                if not self._modes:
+                    try:
+                        probed = (
+                            _probe_v4l2_modes(target)
+                            if fmt == "v4l2"
+                            else _probe_dshow_modes(target)
+                        )
+                        if probed:
+                            self._modes = probed
+                    except Exception as probe_exc:
+                        logger.debug("Startup mode probe failed: %s", probe_exc)
                 container = self._open_container(fmt, target)
             except Exception as exc:
                 self._last_error = str(exc)
@@ -496,6 +720,86 @@ class CaptureManager:
             self.release()
 
 
+    def get_modes(self) -> dict[str, dict[str, list[int]]]:
+        with self._lock:
+            if self._modes:
+                return self._modes
+            is_active = self._thread is not None and self._thread.is_alive()
+            target = self._active_target
+        if is_active and sys.platform == "win32":
+            return {}
+        try:
+            if target is None:
+                fmt, target = self._resolve()
+            else:
+                fmt = "dshow" if sys.platform == "win32" else "v4l2"
+            probed = _probe_v4l2_modes(target) if fmt == "v4l2" else _probe_dshow_modes(target)
+        except Exception as exc:
+            logger.debug("Mode probe failed: %s", exc)
+            return {}
+        if probed:
+            with self._lock:
+                self._modes = probed
+        return probed
+
+    def config(self) -> dict:
+        with self._lock:
+            return {
+                "width": self.width,
+                "height": self.height,
+                "fps": self.fps,
+                "input_format": self.input_format,
+                "stream_fps": self.stream_fps,
+                "stream_mode": self.stream_mode,
+                "platform": sys.platform,
+                "backend": "dshow" if sys.platform == "win32" else "v4l2",
+            }
+
+    def reconfigure(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+        fps: int | None = None,
+        input_format: str | None = None,
+        stream_fps: float | None = None,
+    ) -> dict:
+        with self._reconfig_lock:
+            with self._lock:
+                prev = (self.width, self.height, self.fps, self.input_format, self.stream_fps)
+                new_w = self.width if width is None else width
+                new_h = self.height if height is None else height
+                new_fps = self.fps if fps is None else fps
+                new_fmt = self.input_format if input_format is None else input_format.lower()
+                new_sfps = self.stream_fps if stream_fps is None else max(0.0, stream_fps)
+                was_running = self._thread is not None and self._thread.is_alive()
+
+            if new_fmt not in ("auto", "mjpeg", "yuyv", "yuyv422"):
+                raise ValueError(f"Unsupported input_format: {new_fmt!r}")
+
+            hw_changed = (new_w, new_h, new_fps, new_fmt) != prev[:4]
+            with self._lock:
+                self.width = new_w
+                self.height = new_h
+                self.fps = new_fps
+                self.input_format = new_fmt
+                self.stream_fps = new_sfps
+
+            if hw_changed and was_running:
+                self.stop_capture()
+                try:
+                    self.start_capture()
+                except Exception:
+                    # Roll back to previous working hardware settings
+                    with self._lock:
+                        self.width, self.height, self.fps, self.input_format, self.stream_fps = prev
+                    try:
+                        self.start_capture()
+                    except Exception:
+                        pass
+                    raise
+
+            return self.config()
+
     def get_jpeg_on_demand(
         self, max_width: int | None, quality: int, timeout: float = 5.0
     ) -> bytes | None:
@@ -519,32 +823,70 @@ class CaptureManager:
             self.release()
 
 
-def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManager) -> FastAPI:
-    app = FastAPI(title="Capture Card Viewer", version="0.4.0")
+class CaptureConfigUpdate(BaseModel):
+    width: int | None = Field(default=None, ge=160, le=3840)
+    height: int | None = Field(default=None, ge=120, le=2160)
+    fps: int | None = Field(default=None, ge=1, le=120)
+    input_format: str | None = Field(default=None)
+    stream_fps: float | None = Field(default=None, ge=0, le=120)
 
-    @app.get("/", response_class=HTMLResponse)
-    def index() -> str:
-        return (
-            "<!doctype html><html><head><title>Capture Card Viewer</title></head>"
-            "<body style='margin:0;background:#111;display:flex;"
-            "justify-content:center;align-items:center;height:100vh'>"
-            "<img src='/stream.mjpeg?width=1280' style='max-width:100%;max-height:100vh'/>"
-            "</body></html>"
-        )
+
+def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManager) -> FastAPI:
+    app = FastAPI(title="Capture Card Viewer", version="0.5.0")
+
+    @app.get("/")
+    def index() -> FileResponse:
+        if not INDEX_HTML_PATH.is_file():
+            raise HTTPException(status_code=500, detail=f"Missing UI file: {INDEX_HTML_PATH}")
+        return FileResponse(INDEX_HTML_PATH, media_type="text/html")
+
+    @app.get("/config")
+    def get_config() -> dict:
+        return manager.config()
+
+    @app.get("/modes")
+    def get_modes() -> dict:
+        return {"modes": manager.get_modes()}
+
+    @app.post("/config")
+    def update_config(cfg: CaptureConfigUpdate) -> dict:
+        try:
+            return manager.reconfigure(
+                width=cfg.width,
+                height=cfg.height,
+                fps=cfg.fps,
+                input_format=cfg.input_format,
+                stream_fps=cfg.stream_fps,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Reconfigure failed: {exc}")
 
     @app.get("/health")
     def health() -> dict:
-        shape, ts, seq, codec, active = store.stats()
+        st = store.stats()
+        shape = st["shape"]
+        ts = st["timestamp"]
+        active = st["active"]
+        cpu_pct, rss_mb = _process_stats()
         return {
             "ok": True if manager.on_demand else (shape is not None and active),
             "streaming": manager.is_running,
             "active": active,
-            "input_codec": codec,
+            "input_codec": st["codec"],
+            "passthrough": st["passthrough"],
             "viewers": manager.viewers,
             "on_demand": manager.on_demand,
             "shape": list(shape) if shape is not None else None,
             "age_seconds": round(time.time() - ts, 3) if ts else None,
-            "seq": seq,
+            "seq": st["seq"],
+            "frame_bytes": st["frame_bytes"],
+            "bytes_total": st["bytes_total"],
+            "dropped_packets": st["dropped_packets"],
+            "uptime_seconds": st["uptime_seconds"],
+            "cpu_pct": cpu_pct,
+            "rss_mb": rss_mb,
             "last_error": manager.last_error,
         }
 
@@ -640,6 +982,277 @@ def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManag
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
 
+    @app.get("/stream.mp4")
+    async def stream_mp4(
+        crf: int = Query(16, ge=0, le=40),
+        pix_fmt: str = Query("yuv420p"),
+        gop: int = Query(30, ge=1, le=300),
+        fps: float | None = Query(None, ge=0),
+    ) -> StreamingResponse:
+        if pix_fmt not in ("yuv420p", "yuv422p", "yuv444p"):
+            raise HTTPException(status_code=400, detail=f"Unsupported pix_fmt: {pix_fmt}")
+        try:
+            await asyncio.to_thread(manager.acquire)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
+
+        eff_fps = manager.stream_fps if fps is None else fps
+        min_interval = (1.0 / eff_fps) if eff_fps > 0 else 0.0
+
+        async def generate() -> AsyncIterator[bytes]:
+            class _BufSink:
+                def __init__(self) -> None:
+                    self.parts: list[bytes] = []
+
+                def write(self, data: bytes) -> int:
+                    self.parts.append(bytes(data))
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+                def drain(self) -> bytes:
+                    if not self.parts:
+                        return b""
+                    out_b = b"".join(self.parts)
+                    self.parts.clear()
+                    return out_b
+
+            sink = _BufSink()
+            out_container = None
+            out_stream = None
+            cur_size: tuple[int, int] | None = None
+            last_seq = 0
+            pts = 0
+            next_send = 0.0
+            enc_rate = int(round(eff_fps if eff_fps > 0 else max(1, manager.fps)))
+
+            def _init_muxer(w: int, h: int) -> None:
+                nonlocal out_container, out_stream, cur_size, pts
+                if out_container is not None:
+                    try:
+                        out_container.close()
+                    except Exception:
+                        pass
+                w_e, h_e = max(2, w & ~1), max(2, h & ~1)
+                oc = av.open(
+                    sink,
+                    mode="w",
+                    format="mp4",
+                    options={
+                        "movflags": "frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
+                        "flush_packets": "1",
+                        "frag_duration": "1",
+                    },
+                )
+                st = oc.add_stream("libx264", rate=enc_rate)
+                st.width = w_e
+                st.height = h_e
+                st.pix_fmt = pix_fmt
+                profile = "baseline" if pix_fmt == "yuv420p" else ("high422" if pix_fmt == "yuv422p" else "high444")
+                st.options = {
+                    "preset": "ultrafast",
+                    "tune": "zerolatency",
+                    "crf": str(crf),
+                    "g": str(gop),
+                    "profile": profile,
+                }
+                st.codec_context.thread_count = 4
+                st.codec_context.thread_type = "SLICE"
+                out_container = oc
+                out_stream = st
+                cur_size = (w_e, h_e)
+                pts = 0
+
+            def _encode_one(frame: av.VideoFrame | None, jpg: bytes | None) -> bytes:
+                nonlocal pts
+                if frame is not None:
+                    vf = frame
+                elif jpg is not None:
+                    img = Image.open(io.BytesIO(jpg))
+                    img.load()
+                    vf = av.VideoFrame.from_image(img)
+                else:
+                    return b""
+                if out_container is None or cur_size != (vf.width & ~1, vf.height & ~1):
+                    _init_muxer(vf.width, vf.height)
+                assert out_container is not None and out_stream is not None
+                fv = vf.reformat(width=cur_size[0], height=cur_size[1], format=pix_fmt)
+                fv.pts = pts
+                pts += 1
+                for pkt in out_stream.encode(fv):
+                    out_container.mux(pkt)
+                return sink.drain()
+
+            try:
+                while True:
+                    if min_interval > 0.0:
+                        wait_s = next_send - time.monotonic()
+                        if wait_s > 0.0:
+                            await asyncio.sleep(wait_s)
+                    frame, jpg, last_seq, active = await asyncio.to_thread(
+                        store.wait_next_raw, last_seq, 1.0
+                    )
+                    if frame is None and jpg is None:
+                        if not active:
+                            break
+                        continue
+                    chunk = await asyncio.to_thread(_encode_one, frame, jpg)
+                    if min_interval > 0.0:
+                        next_send = time.monotonic() + min_interval
+                    if chunk:
+                        yield chunk
+            finally:
+                if out_container is not None:
+                    try:
+                        out_container.close()
+                    except Exception:
+                        pass
+                manager.release()
+
+        return StreamingResponse(generate(), media_type="video/mp4")
+
+    @app.get("/stream.tiles")
+    async def stream_tiles(
+        fmt: str = Query("jpeg"),
+        quality: int = Query(95, ge=1, le=100),
+        bands: int = Query(16, ge=1, le=64),
+        fps: float | None = Query(None, ge=0),
+    ) -> StreamingResponse:
+        if fmt not in ("jpeg", "png"):
+            raise HTTPException(status_code=400, detail="fmt must be 'jpeg' or 'png'")
+        try:
+            await asyncio.to_thread(manager.acquire)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
+
+        eff_fps = manager.stream_fps if fps is None else fps
+        min_interval = (1.0 / eff_fps) if eff_fps > 0 else 0.0
+        qscale = _quality_to_qscale(quality)
+        fmt_code = 1 if fmt == "png" else 0
+
+        async def generate() -> AsyncIterator[bytes]:
+            prev_size: tuple[int, int] | None = None
+            prev_bands: list[bytes] = []
+            last_seq = 0
+            next_send = 0.0
+
+            def _diff_and_encode(frame: av.VideoFrame | None, jpg: bytes | None) -> bytes:
+                nonlocal prev_size, prev_bands
+                if frame is None and jpg is not None:
+                    img = Image.open(io.BytesIO(jpg))
+                    img.load()
+                    frame = av.VideoFrame.from_image(img)
+                if frame is None:
+                    return b""
+
+                w, h = frame.width, frame.height
+                band_h = max(1, h // bands)
+                n_bands = (h + band_h - 1) // band_h
+                reset = prev_size != (w, h) or len(prev_bands) != n_bands
+
+                # Exact byte diff in native layout when available (yuyv422 is packed 2B/px)
+                if frame.format.name == "yuyv422":
+                    raw_plane = bytes(frame.planes[0])
+                    stride = w * 2
+                else:
+                    rgb_f = frame.reformat(format="rgb24")
+                    raw_plane = bytes(rgb_f.planes[0])
+                    stride = w * 3
+
+                cur_slices: list[bytes] = []
+                dirty_indices: list[int] = []
+                for idx in range(n_bands):
+                    y0 = idx * band_h
+                    y1 = min(h, y0 + band_h)
+                    sl = raw_plane[y0 * stride : y1 * stride]
+                    cur_slices.append(sl)
+                    if reset or sl != prev_bands[idx]:
+                        dirty_indices.append(idx)
+
+                prev_size = (w, h)
+                prev_bands = cur_slices
+                if not dirty_indices:
+                    return b""
+
+                # Merge adjacent dirty strips to reduce encode/header overhead
+                merged: list[tuple[int, int]] = []
+                for idx in dirty_indices:
+                    y0 = idx * band_h
+                    y1 = min(h, y0 + band_h)
+                    if merged and merged[-1][1] == y0:
+                        merged[-1] = (merged[-1][0], y1)
+                    else:
+                        merged.append((y0, y1))
+
+                # Lazily convert whole frame only once if any strip changed
+                rgb_img = frame.reformat(format="rgb24").to_image() if fmt == "png" else None
+                yuv_frame = frame.reformat(format="yuvj422p") if fmt == "jpeg" else None
+                out_parts: list[bytes] = []
+                for y0, y1 in merged:
+                    sh = y1 - y0
+                    if fmt == "png":
+                        assert rgb_img is not None
+                        crop = rgb_img.crop((0, y0, w, y1))
+                        buf = io.BytesIO()
+                        crop.save(buf, format="PNG", compress_level=1)
+                        payload = buf.getvalue()
+                    else:
+                        assert yuv_frame is not None
+                        # Crop planar yuvj422p directly in numpy-free Python slicing
+                        enc = av.CodecContext.create("mjpeg", "w")
+                        enc.width, enc.height, enc.pix_fmt = w, sh, "yuvj422p"
+                        enc.time_base = fractions.Fraction(1, 30)
+                        enc.qmin = qscale
+                        enc.qmax = qscale
+                        enc.global_quality = qscale * 118
+                        enc.open()
+                        sub = av.VideoFrame(w, sh, "yuvj422p")
+                        for p_i in range(3):
+                            p = yuv_frame.planes[p_i]
+                            ls = p.line_size
+                            pb = bytes(p)
+                            sp = sub.planes[p_i]
+                            sls = sp.line_size
+                            if ls == sls:
+                                sp.update(pb[y0 * ls : y1 * ls])
+                            else:
+                                rw = w if p_i == 0 else w // 2
+                                rows = bytearray(sh * sls)
+                                for r in range(sh):
+                                    s_off = (y0 + r) * ls
+                                    rows[r * sls : r * sls + rw] = pb[s_off : s_off + rw]
+                                sp.update(rows)
+                        pkts = enc.encode(sub) + enc.encode(None)
+                        payload = b"".join(bytes(p) for p in pkts)
+                    # Header: [y0:H][sh:H][w:H][h:H][fmt:B][len:I] = 13 bytes
+                    out_parts.append(struct.pack("<HHHHBI", y0, sh, w, h, fmt_code, len(payload)))
+                    out_parts.append(payload)
+                return b"".join(out_parts)
+
+            try:
+                while True:
+                    if min_interval > 0.0:
+                        wait_s = next_send - time.monotonic()
+                        if wait_s > 0.0:
+                            await asyncio.sleep(wait_s)
+                    frame, jpg, last_seq, active = await asyncio.to_thread(
+                        store.wait_next_raw, last_seq, 1.0
+                    )
+                    if frame is None and jpg is None:
+                        if not active:
+                            break
+                        continue
+                    blob = await asyncio.to_thread(_diff_and_encode, frame, jpg)
+                    if min_interval > 0.0:
+                        next_send = time.monotonic() + min_interval
+                    if blob:
+                        yield blob
+            finally:
+                manager.release()
+
+        return StreamingResponse(generate(), media_type="application/octet-stream")
+
     return app
 
 
@@ -652,11 +1265,10 @@ def capture_loop(
 ) -> None:
     stream = container.streams.video[0]
     codec_name = stream.codec_context.name
-    shape = (
-        (stream.height, stream.width)
-        if (stream.height > 0 and stream.width > 0)
-        else fallback_shape
-    )
+    pix_fmt = stream.codec_context.pix_fmt
+    w = stream.width or (fallback_shape[1] if fallback_shape else 0)
+    h = stream.height or (fallback_shape[0] if fallback_shape else 0)
+    shape = (h, w) if (h > 0 and w > 0) else fallback_shape
     try:
         if codec_name == "mjpeg":
             for pkt in container.demux(stream):
@@ -667,6 +1279,20 @@ def capture_loop(
                 raw = bytes(pkt)
                 if raw[:2] == b"\xff\xd8" and b"\xff\xd9" in raw[-16:]:
                     store.update_jpeg(raw, shape)
+                else:
+                    store.record_dropped()
+        elif codec_name == "rawvideo" and pix_fmt == "yuyv422" and w > 0 and h > 0:
+            expected = w * h * 2
+            for pkt in container.demux(stream):
+                if stop_event.is_set():
+                    break
+                if pkt.size != expected:
+                    store.record_dropped()
+                    continue
+                raw = bytes(pkt)
+                frame = av.VideoFrame(w, h, "yuyv422")
+                frame.planes[0].update(raw)
+                store.update(frame)
         else:
             for frame in container.decode(stream):
                 if stop_event.is_set():
@@ -762,6 +1388,9 @@ def run(
     stream_fps: Annotated[
         float, typer.Option("--stream-fps", help="Default max FPS for /stream.mjpeg (0 = uncapped; override with ?fps=).")
     ] = 0.0,
+    stream_mode: Annotated[
+        str, typer.Option("--stream-mode", help="Default browser stream mode: mjpeg, h264, h264-422, tiles-jpg, or tiles-png.")
+    ] = "mjpeg",
 ) -> None:
     if list_devices:
         print_devices()
@@ -778,6 +1407,7 @@ def run(
         idle_timeout=idle_timeout,
         input_format=input_format,
         stream_fps=stream_fps,
+        stream_mode=stream_mode,
     )
 
     if not on_demand:

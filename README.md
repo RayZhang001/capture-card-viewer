@@ -61,11 +61,16 @@ uv run grab-frame --width 1024 --out /path/to/frame.png
 
 ### Local HTTP Endpoints (`http://127.0.0.1:8765`)
 
-- `GET /` — browser live preview (`<img src="/stream.mjpeg">`)
-- `GET /health` — JSON status, `active`, `input_codec`, `viewers`, frame dimensions, frame age, sequence counter, and `last_error`
+- `GET /` — browser live preview with one-click **Sharp** (`1920×1080 @ 10 yuyv + tiles-png`) / **Smooth** (`1920×1080 @ 50 mjpeg`) presets, collapsible capture controls (dynamic resolution/FPS/format from the device, stream mode selector, FPS cap, JPEG quality / H.264 CRF, `1:1`/Fit zoom, lossless `PNG` snapshot link), and a clickable telemetry pill/panel
+- `GET /config` — current capture configuration (`width`, `height`, `fps`, `input_format`, `stream_fps`, `stream_mode`, `platform`, `backend`)
+- `GET /modes` — supported discrete `(format, resolution, fps)` modes queried from the device
+- `POST /config` — update capture settings (JSON body; restarts active capture to apply hardware changes and rolls back if opening the new mode fails)
+- `GET /health` — JSON status, `active`, `input_codec`, `passthrough`, `viewers`, frame dimensions, frame age, sequence counter, `frame_bytes`, `bytes_total`, `dropped_packets`, `uptime_seconds`, optional Linux `cpu_pct`/`rss_mb`, and `last_error`
 - `GET /frame.png?width=1280` — returns raw PNG bytes
 - `GET /frame.jpg?width=1280&quality=85` — returns raw JPEG bytes (uses zero-copy MJPEG passthrough when capture is `mjpeg` and no downscale is needed)
-- `GET /stream.mjpeg?width=1280&quality=80&fps=0` — live MJPEG stream (`multipart/x-mixed-replace`; omit `fps` to use `--stream-fps`, or pass `0` for uncapped)
+- `GET /stream.mjpeg?width=1280&quality=80&fps=0` — live MJPEG stream (`multipart/x-mixed-replace`; zero-copy passthrough for `mjpeg` input, direct PyAV `yuvj422p` `4:2:2` encoding for `rawvideo` input; omit `fps` to use `--stream-fps`, or pass `0` for uncapped)
+- `GET /stream.mp4?crf=16&pix_fmt=yuv420p&gop=30&fps=0` — low-latency `libx264` (`ultrafast`, `zerolatency`) fragmented MP4 stream for browser MSE (`yuv420p`, `yuv422p`, or `yuv444p`)
+- `GET /stream.tiles?fmt=jpeg&quality=95&bands=16&fps=0` — dirty-band HTTP stream that diffs horizontal strips and sends only changed regions as `4:2:2` JPEG or lossless PNG (`<13-byte header + payload>`)
 - `GET /save?width=1280` — saves PNG to `captures\latest_capture.png` (or `?out=...`)
 
 ### Performance & Lifecycle Options
