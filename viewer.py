@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import webbrowser
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Annotated
 
@@ -41,52 +41,167 @@ cli = typer.Typer(
 
 
 class FrameStore:
-    """Thread-safe holder for the latest raw VideoFrame with change notifications."""
+    """Thread-safe holder for the latest raw VideoFrame or MJPEG packet with JPEG cache."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._frame: av.VideoFrame | None = None
+        self._jpeg_bytes: bytes | None = None
+        self._shape: tuple[int, int] | None = None
+        self._codec: str | None = None
         self._timestamp = 0.0
         self._seq = 0
+        self._active = False
+        self._jpeg_cache: dict[tuple[int | None, int], tuple[int, bytes]] = {}
+
+    def start(self, codec: str | None = None) -> None:
+        with self._cond:
+            self._frame = None
+            self._jpeg_bytes = None
+            self._shape = None
+            self._codec = codec
+            self._timestamp = 0.0
+            self._active = True
+            self._jpeg_cache.clear()
+            self._cond.notify_all()
 
     def update(self, frame: av.VideoFrame) -> None:
         with self._cond:
             self._frame = frame
+            self._jpeg_bytes = None
+            self._shape = (frame.height, frame.width)
             self._timestamp = time.time()
             self._seq += 1
+            self._jpeg_cache.clear()
+            self._cond.notify_all()
+
+    def update_jpeg(self, jpeg_bytes: bytes, shape: tuple[int, int] | None = None) -> None:
+        with self._cond:
+            self._frame = None
+            self._jpeg_bytes = jpeg_bytes
+            if shape and shape[0] > 0 and shape[1] > 0:
+                self._shape = shape
+            self._timestamp = time.time()
+            self._seq += 1
+            self._jpeg_cache.clear()
             self._cond.notify_all()
 
     def clear(self) -> None:
         with self._cond:
             self._frame = None
+            self._jpeg_bytes = None
+            self._shape = None
             self._timestamp = 0.0
+            self._active = False
+            self._jpeg_cache.clear()
             self._cond.notify_all()
 
-    def stats(self) -> tuple[tuple[int, int] | None, float, int]:
+    def stats(self) -> tuple[tuple[int, int] | None, float, int, str | None, bool]:
         with self._cond:
-            if self._frame is None:
-                return None, 0.0, self._seq
-            return (self._frame.height, self._frame.width), self._timestamp, self._seq
+            return self._shape, self._timestamp, self._seq, self._codec, self._active
+
+    def _materialize_pil(
+        self,
+        frame: av.VideoFrame | None,
+        jpeg_bytes: bytes | None,
+        max_width: int | None,
+    ) -> Image.Image | None:
+        if frame is not None:
+            return frame_to_pil(frame, max_width)
+        if jpeg_bytes is not None:
+            img = Image.open(io.BytesIO(jpeg_bytes))
+            img.load()
+            if max_width and max_width > 0 and img.width > max_width:
+                new_h = max(1, round(img.height * (max_width / float(img.width))))
+                img = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
+            return img
+        return None
 
     def get_image(self, max_width: int | None) -> tuple[Image.Image | None, int]:
         with self._cond:
-            if self._frame is None:
-                return None, self._seq
             frame = self._frame
+            jpeg_bytes = self._jpeg_bytes
             seq = self._seq
-        return frame_to_pil(frame, max_width), seq
+        return self._materialize_pil(frame, jpeg_bytes, max_width), seq
 
     def wait_next(
         self, last_seq: int, max_width: int | None, timeout: float = 1.0
     ) -> tuple[Image.Image | None, int]:
         with self._cond:
-            if self._seq == last_seq:
+            if self._seq == last_seq and self._active:
                 self._cond.wait(timeout=timeout)
-            if self._frame is None or self._seq == last_seq:
+            if (self._frame is None and self._jpeg_bytes is None) or self._seq == last_seq:
                 return None, self._seq
             frame = self._frame
+            jpeg_bytes = self._jpeg_bytes
             seq = self._seq
-        return frame_to_pil(frame, max_width), seq
+        return self._materialize_pil(frame, jpeg_bytes, max_width), seq
+
+    def _resolve_jpeg(
+        self,
+        seq: int,
+        frame: av.VideoFrame | None,
+        jpeg_bytes: bytes | None,
+        shape: tuple[int, int] | None,
+        max_width: int | None,
+        quality: int,
+    ) -> bytes | None:
+        norm_w = max_width if (max_width and max_width > 0) else None
+        # Zero-copy passthrough when capture is already MJPEG and no downscale is needed
+        if jpeg_bytes is not None and (
+            norm_w is None or (shape is not None and shape[1] > 0 and norm_w >= shape[1])
+        ):
+            return jpeg_bytes
+
+        cache_key = (norm_w, quality)
+        with self._cond:
+            cached = self._jpeg_cache.get(cache_key)
+            if cached is not None and cached[0] == seq:
+                return cached[1]
+
+        img = self._materialize_pil(frame, jpeg_bytes, norm_w)
+        if img is None:
+            return None
+        encoded = encode_image(img, "JPEG", quality)
+
+        with self._cond:
+            if self._seq == seq:
+                if len(self._jpeg_cache) >= 16:
+                    self._jpeg_cache.clear()
+                self._jpeg_cache[cache_key] = (seq, encoded)
+        return encoded
+
+    def get_jpeg(
+        self, max_width: int | None, quality: int
+    ) -> tuple[bytes | None, int, bool]:
+        with self._cond:
+            frame = self._frame
+            jpeg_bytes = self._jpeg_bytes
+            shape = self._shape
+            seq = self._seq
+            active = self._active
+        if frame is None and jpeg_bytes is None:
+            return None, seq, active
+        return self._resolve_jpeg(seq, frame, jpeg_bytes, shape, max_width, quality), seq, active
+
+    def wait_next_jpeg(
+        self,
+        last_seq: int,
+        max_width: int | None,
+        quality: int,
+        timeout: float = 1.0,
+    ) -> tuple[bytes | None, int, bool]:
+        with self._cond:
+            if self._seq == last_seq and self._active:
+                self._cond.wait(timeout=timeout)
+            active = self._active
+            if (self._frame is None and self._jpeg_bytes is None) or self._seq == last_seq:
+                return None, self._seq, active
+            frame = self._frame
+            jpeg_bytes = self._jpeg_bytes
+            shape = self._shape
+            seq = self._seq
+        return self._resolve_jpeg(seq, frame, jpeg_bytes, shape, max_width, quality), seq, active
 
 
 def frame_to_pil(frame: av.VideoFrame, max_width: int | None) -> Image.Image:
@@ -187,6 +302,8 @@ class CaptureManager:
         store: FrameStore,
         on_demand: bool = False,
         idle_timeout: float = 10.0,
+        input_format: str = "auto",
+        stream_fps: float = 0.0,
     ) -> None:
         self.device = device
         self.width = width
@@ -195,6 +312,8 @@ class CaptureManager:
         self.store = store
         self.on_demand = on_demand
         self.idle_timeout = max(1.0, idle_timeout)
+        self.input_format = input_format.lower()
+        self.stream_fps = max(0.0, stream_fps)
 
         self._lock = threading.Lock()
         self._viewers = 0
@@ -229,6 +348,31 @@ class CaptureManager:
             return devs[0]["backend"], devs[0]["id"]
         return resolve_target(self.device)
 
+    def _open_container(self, fmt: str, target: str) -> av.container.InputContainer:
+        base_opts = {"video_size": f"{self.width}x{self.height}", "framerate": str(self.fps)}
+        if fmt == "dshow":
+            base_opts["rtbufsize"] = "64M"
+            # Note: PyAV does not map dshow's `vcodec` option to AVFormatContext.video_codec_id.
+            return av.open(target, format=fmt, options=base_opts)
+
+        if fmt == "v4l2" and self.input_format in ("mjpeg", "yuyv", "yuyv422"):
+            v4l2_fmt = "mjpeg" if self.input_format == "mjpeg" else "yuyv422"
+            opts = {**base_opts, "input_format": v4l2_fmt}
+            try:
+                return av.open(target, format=fmt, options=opts)
+            except Exception as exc:
+                logger.warning(
+                    "Opening %s with input_format=%s failed (%s); falling back to device default.",
+                    target,
+                    v4l2_fmt,
+                    exc,
+                )
+        return av.open(target, format=fmt, options=base_opts)
+
+    def _set_error(self, message: str) -> None:
+        with self._lock:
+            self._last_error = message
+
     def start_capture(self) -> None:
         with self._lock:
             if self._idle_timer is not None:
@@ -238,26 +382,25 @@ class CaptureManager:
                 return
             try:
                 fmt, target = self._resolve()
-                options = {"video_size": f"{self.width}x{self.height}", "framerate": str(self.fps)}
-                if fmt == "dshow":
-                    options["rtbufsize"] = "64M"
-                container = av.open(target, format=fmt, options=options)
+                container = self._open_container(fmt, target)
             except Exception as exc:
                 self._last_error = str(exc)
                 logger.error("Failed to open capture device %r: %s", self.device, exc)
                 raise
 
+            codec_name = container.streams.video[0].codec_context.name
             self._last_error = None
             self._active_target = target
             self._container = container
             self._stop_event = threading.Event()
+            self.store.start(codec=codec_name)
             self._thread = threading.Thread(
                 target=self._run_loop,
                 args=(container, self._stop_event),
                 daemon=True,
             )
             self._thread.start()
-            logger.info("Capture started on %s (%s)", target, fmt)
+            logger.info("Capture started on %s (%s, codec=%s)", target, fmt, codec_name)
 
     def _run_loop(
         self,
@@ -265,7 +408,13 @@ class CaptureManager:
         stop_event: threading.Event,
     ) -> None:
         try:
-            capture_loop(container, self.store, stop_event)
+            capture_loop(
+                container,
+                self.store,
+                stop_event,
+                fallback_shape=(self.height, self.width),
+                on_error=self._set_error,
+            )
         finally:
             try:
                 container.close()
@@ -347,8 +496,31 @@ class CaptureManager:
             self.release()
 
 
+    def get_jpeg_on_demand(
+        self, max_width: int | None, quality: int, timeout: float = 5.0
+    ) -> bytes | None:
+        self.acquire()
+        try:
+            jpg, seq, _active = self.store.get_jpeg(max_width, quality)
+            if jpg is not None:
+                return jpg
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                remaining = max(0.1, min(0.5, deadline - time.monotonic()))
+                jpg, seq, active = self.store.wait_next_jpeg(
+                    seq, max_width, quality, timeout=remaining
+                )
+                if jpg is not None:
+                    return jpg
+                if not active:
+                    return None
+            return None
+        finally:
+            self.release()
+
+
 def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManager) -> FastAPI:
-    app = FastAPI(title="Capture Card Viewer", version="0.3.1")
+    app = FastAPI(title="Capture Card Viewer", version="0.4.0")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
@@ -362,10 +534,12 @@ def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManag
 
     @app.get("/health")
     def health() -> dict:
-        shape, ts, seq = store.stats()
+        shape, ts, seq, codec, active = store.stats()
         return {
-            "ok": True if manager.on_demand else (shape is not None),
+            "ok": True if manager.on_demand else (shape is not None and active),
             "streaming": manager.is_running,
+            "active": active,
+            "input_codec": codec,
             "viewers": manager.viewers,
             "on_demand": manager.on_demand,
             "shape": list(shape) if shape is not None else None,
@@ -390,12 +564,12 @@ def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManag
         quality: int = Query(85, ge=1, le=100),
     ) -> Response:
         try:
-            img = manager.get_image_on_demand(width or None)
+            jpg = manager.get_jpeg_on_demand(width or None, quality)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
-        if img is None:
+        if jpg is None:
             raise HTTPException(status_code=503, detail="No frame captured yet")
-        return Response(content=encode_image(img, "JPEG", quality), media_type="image/jpeg")
+        return Response(content=jpg, media_type="image/jpeg")
 
     @app.get("/save")
     def save_frame(
@@ -423,22 +597,34 @@ def create_app(store: FrameStore, default_save_path: Path, manager: CaptureManag
     async def stream_mjpeg(
         width: int = Query(1280, ge=0),
         quality: int = Query(80, ge=1, le=100),
+        fps: float | None = Query(None, ge=0),
     ) -> StreamingResponse:
         try:
             await asyncio.to_thread(manager.acquire)
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Capture unavailable: {exc}")
 
+        eff_fps = manager.stream_fps if fps is None else fps
+        min_interval = (1.0 / eff_fps) if eff_fps > 0 else 0.0
+
         async def generate() -> AsyncIterator[bytes]:
             last_seq = 0
+            next_send = 0.0
             try:
                 while True:
-                    img, last_seq = await asyncio.to_thread(
-                        store.wait_next, last_seq, width or None, 1.0
+                    if min_interval > 0.0:
+                        wait_s = next_send - time.monotonic()
+                        if wait_s > 0.0:
+                            await asyncio.sleep(wait_s)
+                    jpg, last_seq, active = await asyncio.to_thread(
+                        store.wait_next_jpeg, last_seq, width or None, quality, 1.0
                     )
-                    if img is None:
+                    if jpg is None:
+                        if not active:
+                            break
                         continue
-                    jpg = encode_image(img, "JPEG", quality)
+                    if min_interval > 0.0:
+                        next_send = time.monotonic() + min_interval
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"
@@ -461,16 +647,36 @@ def capture_loop(
     container: av.container.InputContainer,
     store: FrameStore,
     stop_event: threading.Event,
+    fallback_shape: tuple[int, int] | None = None,
+    on_error: Callable[[str], None] | None = None,
 ) -> None:
     stream = container.streams.video[0]
+    codec_name = stream.codec_context.name
+    shape = (
+        (stream.height, stream.width)
+        if (stream.height > 0 and stream.width > 0)
+        else fallback_shape
+    )
     try:
-        for frame in container.decode(stream):
-            if stop_event.is_set():
-                break
-            store.update(frame)
+        if codec_name == "mjpeg":
+            for pkt in container.demux(stream):
+                if stop_event.is_set():
+                    break
+                if pkt.size <= 0:
+                    continue
+                raw = bytes(pkt)
+                if raw[:2] == b"\xff\xd8" and b"\xff\xd9" in raw[-16:]:
+                    store.update_jpeg(raw, shape)
+        else:
+            for frame in container.decode(stream):
+                if stop_event.is_set():
+                    break
+                store.update(frame)
     except av.FFmpegError as exc:
         if not stop_event.is_set():
             logger.error("Capture stream error: %s", exc)
+            if on_error is not None:
+                on_error(str(exc))
 
 
 def run_tk_window(store: FrameStore, title: str, server: uvicorn.Server) -> None:
@@ -547,6 +753,12 @@ def run(
     idle_timeout: Annotated[
         float, typer.Option("--idle-timeout", help="Seconds to keep capture open after last viewer leaves (on-demand mode).")
     ] = 10.0,
+    input_format: Annotated[
+        str, typer.Option("--input-format", help="Preferred input pixel/codec format on v4l2: auto, mjpeg, or yuyv.")
+    ] = "mjpeg" if sys.platform.startswith("linux") else "auto",
+    stream_fps: Annotated[
+        float, typer.Option("--stream-fps", help="Default max FPS for /stream.mjpeg (0 = uncapped; override with ?fps=).")
+    ] = 0.0,
 ) -> None:
     if list_devices:
         print_devices()
@@ -561,6 +773,8 @@ def run(
         store=store,
         on_demand=on_demand,
         idle_timeout=idle_timeout,
+        input_format=input_format,
+        stream_fps=stream_fps,
     )
 
     if not on_demand:

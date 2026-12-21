@@ -62,8 +62,14 @@ uv run grab-frame --width 1024 --out /path/to/frame.png
 ### Local HTTP Endpoints (`http://127.0.0.1:8765`)
 
 - `GET /` — browser live preview (`<img src="/stream.mjpeg">`)
-- `GET /health` — JSON status, frame dimensions, frame age, and sequence counter
+- `GET /health` — JSON status, `active`, `input_codec`, `viewers`, frame dimensions, frame age, sequence counter, and `last_error`
 - `GET /frame.png?width=1280` — returns raw PNG bytes
-- `GET /frame.jpg?width=1280&quality=85` — returns raw JPEG bytes
-- `GET /stream.mjpeg?width=1280&quality=80` — live MJPEG stream (`multipart/x-mixed-replace`)
+- `GET /frame.jpg?width=1280&quality=85` — returns raw JPEG bytes (uses zero-copy MJPEG passthrough when capture is `mjpeg` and no downscale is needed)
+- `GET /stream.mjpeg?width=1280&quality=80&fps=0` — live MJPEG stream (`multipart/x-mixed-replace`; omit `fps` to use `--stream-fps`, or pass `0` for uncapped)
 - `GET /save?width=1280` — saves PNG to `captures\latest_capture.png` (or `?out=...`)
+
+### Performance & Lifecycle Options
+
+- `--on-demand` / `--idle-timeout 10` — open the capture device only while viewers or snapshot requests are active, and release it after idling.
+- `--input-format mjpeg|yuyv|auto` — preferred `v4l2` input format on Linux (defaults to `mjpeg` on Linux with fallback to device default; `auto` on Windows, where PyAV ignores `dshow` `vcodec`). When the device opens as `mjpeg`, raw JPEG packets are forwarded without decoding or re-encoding whenever `width=0` or `width >= capture_width`.
+- `--stream-fps 15` — default max FPS for `/stream.mjpeg` (`0` = uncapped) to limit bandwidth and TCP buffering over remote links.
