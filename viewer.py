@@ -736,8 +736,11 @@ def run(
         int, typer.Option("--fps", help="Requested capture frame rate.")
     ] = 60,
     port: Annotated[
-        int, typer.Option("--port", help="Local HTTP server port.")
+        int, typer.Option("--port", help="HTTP server port.")
     ] = 8765,
+    host: Annotated[
+        str, typer.Option("--host", help="HTTP server bind address (use 0.0.0.0 for LAN access).")
+    ] = "127.0.0.1",
     out: Annotated[
         Path, typer.Option("--out", help="Default path for /save.")
     ] = DEFAULT_SAVE_PATH,
@@ -791,10 +794,11 @@ def run(
 
     app = create_app(store, out, manager)
     server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+        uvicorn.Config(app, host=host, port=port, log_level="warning")
     )
 
-    url = f"http://127.0.0.1:{port}/"
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{display_host}:{port}/"
     if on_demand:
         logger.info("On-demand capture server ready (%s, idle=%ss) at %s", device, idle_timeout, url)
     else:

@@ -73,3 +73,4 @@ uv run grab-frame --width 1024 --out /path/to/frame.png
 - `--on-demand` / `--idle-timeout 10` — open the capture device only while viewers or snapshot requests are active, and release it after idling.
 - `--input-format mjpeg|yuyv|auto` — preferred `v4l2` input format on Linux (defaults to `mjpeg` on Linux with fallback to device default; `auto` on Windows, where PyAV ignores `dshow` `vcodec`). When the device opens as `mjpeg`, raw JPEG packets are forwarded without decoding or re-encoding whenever `width=0` or `width >= capture_width`.
 - `--stream-fps 15` — default max FPS for `/stream.mjpeg` (`0` = uncapped) to limit bandwidth and TCP buffering over remote links.
+- `--host 0.0.0.0` — HTTP bind address (defaults to `127.0.0.1`; pass `0.0.0.0` to expose on LAN as well).
